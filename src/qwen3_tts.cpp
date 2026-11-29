@@ -1,6 +1,7 @@
 #include <atomic>
 #include "qwen3_tts.h"
 #include "gguf_loader.h"
+#include "reference_cache.h"
 
 #include <cstdio>
 #include <cstring>
@@ -378,6 +379,9 @@ bool Qwen3TTS::load_models(const std::string & model_dir) {
     low_mem_mode_ = low_mem_env && low_mem_env[0] != '\0' && low_mem_env[0] != '0';
     if (low_mem_mode_)
         fprintf(stderr, "  Low-memory mode enabled\n");
+
+    speaker_cache_identity_ = reference_model_identity(tts_model_path_);
+    mimi_cache_identity_ = reference_model_identity(decoder_model_path_);
 
     // ---- Load text tokenizer -------------------------------------------
     fprintf(stderr, "Loading TTS model: %s\n", tts_model_path_.c_str());
@@ -874,15 +878,9 @@ int32_t Qwen3TTS::synthesize_codes_with_voice(const std::string & text,
         resample_linear(ref_samples.data(), (int)ref_samples.size(), ref_sr, resampled, encoder_sample_rate_);
         ref_samples = std::move(resampled);
     }
-    if (!ensure_encoder_loaded(params)) return -1;
     std::vector<float> emb;
-    if ((int32_t)ref_samples.size() > 30 * encoder_sample_rate_)
-        fprintf(stderr, "  [warn] Reference audio %.1fs > 30s -- encoder will be slow. 3-30s recommended.\n",
-                ref_samples.size() / (float)encoder_sample_rate_);
-    if (!audio_encoder_.encode(ref_samples.data(), (int32_t)ref_samples.size(), emb)) {
-        error_msg_ = "Speaker encoding failed: " + audio_encoder_.get_error();
+    if (!extract_speaker_embedding(ref_samples.data(), (int32_t)ref_samples.size(), emb, params))
         return -1;
-    }
     return synthesize_codes_with_embedding(text, emb.data(), (int32_t)emb.size(),
                                             codes_out, n_codebooks_out, params);
 }
@@ -1153,7 +1151,6 @@ tts_result Qwen3TTS::synthesize_with_voice(const std::string & text,
 
     int64_t t_total_start = get_time_ms();
 
-    if (!ensure_encoder_loaded(params, &result)) return result;
 
     // Extract or reuse cached speaker embedding
     int64_t t0 = get_time_ms();
@@ -1168,15 +1165,15 @@ tts_result Qwen3TTS::synthesize_with_voice(const std::string & text,
         std::memcmp(voice_ref_cache_.ref_samples.data(), ref_samples,
                     (size_t)n_ref_samples * sizeof(float)) == 0;
 
+    const bool need_mimi = params.icl_mode && !params.ref_text.empty() && mimi_encoder_loaded_;
+    const std::string pcm_digest = (!cache_hit || (need_mimi && !voice_ref_cache_.has_mimi_codes))
+        ? reference_pcm_digest(ref_samples, n_ref_samples) : std::string();
     if (cache_hit) {
         speaker_embedding = voice_ref_cache_.speaker_embedding;
         result.t_encode_ms = get_time_ms() - t0;
     } else {
-        if (n_ref_samples > 30 * encoder_sample_rate_)
-            fprintf(stderr, "  [warn] Reference audio %.1fs > 30s -- encoder will be slow. 3-30s recommended.\n",
-                    n_ref_samples / (float)encoder_sample_rate_);
-        if (!audio_encoder_.encode(ref_samples, n_ref_samples, speaker_embedding)) {
-            result.error_msg = "Speaker encoding failed: " + audio_encoder_.get_error();
+        if (!prepare_speaker_embedding(ref_samples, n_ref_samples, params, pcm_digest, speaker_embedding)) {
+            result.error_msg = error_msg_;
             return result;
         }
         result.t_encode_ms = get_time_ms() - t0;
@@ -1223,23 +1220,44 @@ tts_result Qwen3TTS::synthesize_with_voice(const std::string & text,
             int32_t n_ref_frames = 0;
             bool mimi_ok = false;
             const int64_t t_mimi_start = get_time_ms();
-            if (cache_hit && voice_ref_cache_.has_mimi_codes && voice_ref_cache_.n_ref_frames > 0) {
+            const char *mimi_source = "encoder";
+            if (cache_hit && voice_ref_cache_.has_mimi_codes) {
                 ref_codes    = voice_ref_cache_.ref_codes;
                 n_ref_frames = voice_ref_cache_.n_ref_frames;
                 mimi_ok      = true;
-            } else if (mimi_encoder_.encode(ref_samples, n_ref_samples, ref_codes, n_ref_frames) &&
-                       n_ref_frames > 0) {
-                mimi_ok = true;
-                if (cacheable_ref && voice_ref_cache_.ref_samples.size() == (size_t)n_ref_samples) {
+                mimi_source  = "memory";
+            } else {
+                const auto path = reference_entry_path(pcm_digest, mimi_cache_identity_, false);
+                const auto &cfg = mimi_encoder_.get_config();
+                const auto bytes = reference_entry_bytes(path);
+                if (bytes && cfg.num_valid_quantizers > 0 &&
+                    bytes % (sizeof(int32_t) * cfg.num_valid_quantizers) == 0) {
+                    ref_codes.resize(bytes / sizeof(int32_t));
+                    mimi_ok = read_reference_entry(path, ref_codes.data(), bytes) &&
+                        std::all_of(ref_codes.begin(), ref_codes.end(), [&](int32_t id) {
+                            return id >= 0 && id < cfg.codebook_size;
+                        });
+                    if (mimi_ok) {
+                        n_ref_frames = ref_codes.size() / cfg.num_valid_quantizers;
+                        mimi_source = "disk";
+                    }
+                }
+                if (!mimi_ok) {
+                    mimi_ok = mimi_encoder_.encode(ref_samples, n_ref_samples, ref_codes, n_ref_frames) &&
+                              n_ref_frames > 0;
+                    if (mimi_ok)
+                        write_reference_entry(path, ref_codes.data(), ref_codes.size() * sizeof(int32_t));
+                }
+                if (mimi_ok && cacheable_ref) {
                     voice_ref_cache_.has_mimi_codes = true;
                     voice_ref_cache_.ref_codes      = ref_codes;
                     voice_ref_cache_.n_ref_frames   = n_ref_frames;
                 }
             }
             if (params.print_timing) {
-                fprintf(stderr, "  [ICL reference] speaker=%lld ms Mimi=%lld ms cached=%d\n",
+                fprintf(stderr, "  [ICL reference] speaker=%lld ms Mimi=%lld ms Mimi source=%s\n",
                         (long long)result.t_encode_ms,
-                        (long long)(get_time_ms() - t_mimi_start), cache_hit ? 1 : 0);
+                        (long long)(get_time_ms() - t_mimi_start), mimi_source);
             }
             if (mimi_ok) {
 
@@ -1388,6 +1406,24 @@ bool Qwen3TTS::extract_speaker_embedding(const float * ref_samples, int32_t n_re
                                           std::vector<float> & embedding,
                                           const tts_params & params) {
     if (!models_loaded_) { error_msg_ = "Models not loaded"; return false; }
+    return prepare_speaker_embedding(ref_samples, n_ref_samples, params,
+                                     reference_pcm_digest(ref_samples, n_ref_samples), embedding);
+}
+
+bool Qwen3TTS::prepare_speaker_embedding(const float *ref_samples, int32_t n_ref_samples,
+                                        const tts_params &params, const std::string &pcm_digest,
+                                        std::vector<float> &embedding) {
+    const auto path = reference_entry_path(pcm_digest, speaker_cache_identity_, true);
+    const int32_t dim = get_embedding_dim();
+    if (!path.empty() && dim > 0 && reference_entry_bytes(path) == size_t(dim) * sizeof(float)) {
+        embedding.resize(dim);
+        std::string validation_error;
+        if (read_reference_entry(path, embedding.data(), embedding.size() * sizeof(float)) &&
+            validate_speaker_embedding(embedding.data(), dim, dim, validation_error)) {
+            if (params.print_timing) fprintf(stderr, "  [reference cache] speaker source=disk\n");
+            return true;
+        }
+    }
     if (!ensure_encoder_loaded(params)) return false;
     if (n_ref_samples > 30 * encoder_sample_rate_)
         fprintf(stderr, "  [warn] Reference audio %.1fs > 30s -- encoder will be slow. 3-30s recommended.\n",
@@ -1396,6 +1432,9 @@ bool Qwen3TTS::extract_speaker_embedding(const float * ref_samples, int32_t n_re
         error_msg_ = "Speaker encoding failed: " + audio_encoder_.get_error();
         return false;
     }
+    if (!validate_speaker_embedding(embedding.data(), embedding.size(), dim, error_msg_)) return false;
+    write_reference_entry(path, embedding.data(), embedding.size() * sizeof(float));
+    if (!path.empty() && params.print_timing) fprintf(stderr, "  [reference cache] speaker source=encoder\n");
     return true;
 }
 

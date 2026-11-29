@@ -72,6 +72,22 @@ On a prepared Android/Termux installation, `sh npu-max.sh --help` shows launcher
 
 `--vocoder-chunk-frames` accepts 17–256 (default 100), including up to 16 frames of replayed context. Larger windows trade memory and latency for less overlap; they do not guarantee full-history equivalence or improved speech quality.
 
+### Reusing a voice reference
+
+The NPU-Max launcher caches reference conditioning across runs in
+`.cache/npu-max/references/` under the fork checkout. Use your usual `-r`
+and `--ref-text` arguments. On reuse, the CLI reports `speaker source=disk`
+and, for ICL, `Mimi source=disk`. You can change the transcript or target text.
+The speaker entry follows the TTS model and encoder settings. The Mimi entry
+follows the tokenizer GGUF, so both model sizes can share it.
+
+Set `QWEN3_TTS_REFERENCE_CACHE_DIR` to choose a directory, or set it to an
+empty string to disable disk caching. Direct CLI and library users opt in by
+setting the directory. Disk caching requires a POSIX build with OpenSSL
+libcrypto. The directory holds lossless speaker vectors and codec IDs and can
+be cleared between runs. Entries use a digest of the resampled PCM and local
+GGUF file identity. A missing or damaged entry is recomputed independently.
+
 ## Architecture
 
 ```

@@ -279,6 +279,7 @@ target_link_libraries(audio_tokenizer_decoder PUBLIC
 # Qwen3 TTS library (full pipeline)
 add_library(qwen3_tts STATIC
     src/qwen3_tts.cpp
+    src/reference_cache.cpp
 )
 target_include_directories(qwen3_tts PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -292,6 +293,15 @@ target_link_libraries(qwen3_tts PUBLIC
     audio_tokenizer_decoder
     Threads::Threads
 )
+if(UNIX)
+    find_package(OpenSSL QUIET COMPONENTS Crypto)
+    if(TARGET OpenSSL::Crypto)
+        target_compile_definitions(qwen3_tts PRIVATE QWEN_REFERENCE_CACHE)
+        target_link_libraries(qwen3_tts PRIVATE OpenSSL::Crypto)
+    else()
+        message(STATUS "Persistent reference cache disabled (libcrypto unavailable)")
+    endif()
+endif()
 if(WIN32)
     target_link_libraries(qwen3_tts PUBLIC psapi)
 endif()

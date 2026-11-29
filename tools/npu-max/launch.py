@@ -262,6 +262,7 @@ def main(argv):
     for key in ['QWEN3_TTS_FORCE_CPU', 'GGML_PROFILE_OPS', 'GGML_OPENCL_QCOM_RECORD',
                 'GGML_OPENCL_Q8_SMALL2', 'GGML_HEXAGON_OPSTAGE']:
         env.pop(key, None)
+    env.setdefault('QWEN3_TTS_REFERENCE_CACHE_DIR', str(ROOT / '.cache/npu-max/references'))
     backend = {'htp': 'hexagon', 'mixed': 'hexagon', 'cpu': 'cpu', 'opencl': 'opencl'}[profile]
     env.update(QWEN_NPU_MAX_PROFILE=profile,
                QWEN3_TTS_TRANSFORMER_BACKEND=backend,

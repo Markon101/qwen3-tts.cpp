@@ -365,6 +365,9 @@ private:
                                  const tts_params & params,
                                  int32_t trim_prefix_frames = 0);
 
+    bool prepare_speaker_embedding(const float *samples, int32_t count, const tts_params &params,
+                                   const std::string &pcm_digest, std::vector<float> &embedding);
+
     // Encoder lazy-load helper
     bool ensure_encoder_loaded(const tts_params & params, tts_result * result = nullptr);
 
@@ -397,6 +400,8 @@ private:
     std::string error_msg_;
     std::string tts_model_path_;
     std::string decoder_model_path_;
+    std::string speaker_cache_identity_;
+    std::string mimi_cache_identity_;
 
     // generation_config.json defaults
     struct gen_defaults {

@@ -62,6 +62,24 @@ The frozen `.cache/npu` baseline is distinct from `.cache/npu-max`. Check all
 entries in `.cache/npu-max/protected-baseline.json` before and after work. Never
 replace the baseline merely to test an NPU-Max change.
 
+## Persistent reference cache check (2026-11-29)
+
+With `QWEN_MODELS_DIR` pointing at the prepared models, run the following from
+the fork. Use a short reference and its transcript. The test creates an isolated
+cache and runs each generation in a separate process.
+
+```sh
+python tools/npu-max/test-reference-cache.py --size 0.6b reference.wav 'Reference transcript'
+python tools/npu-max/test-reference-cache.py --size 1.7b reference.wav 'Reference transcript'
+```
+
+On the Termux HTP profile, a two-second reference and a 20-frame greedy limit
+produced byte-identical WAVs within each model size across disabled, cold and
+warm cache runs. Flipping one byte in the Mimi entry triggered a Mimi-only
+rebuild on both sizes. Flipping a speaker byte also triggered a speaker-only
+rebuild on 1.7B. All repaired runs matched their disabled-cache WAV.
+These checks cover short ICL synthesis. The owner skipped listening for this change.
+
 ## Controllable vocoder windows
 
 The rebuilt NPU-Max launcher and native CLI accept:
