@@ -1284,6 +1284,12 @@ struct ggml_cgraph * AudioTokenizerDecoder::build_graph(int32_t n_frames) {
 
 bool AudioTokenizerDecoder::decode(const int32_t * codes, int32_t n_frames,
                                     std::vector<float> & samples, int32_t chunk_frames) {
+    return decode_suffix(codes, n_frames, samples, chunk_frames, 0);
+}
+
+bool AudioTokenizerDecoder::decode_suffix(const int32_t * codes, int32_t n_frames,
+                                           std::vector<float> & samples, int32_t chunk_frames,
+                                           int32_t trim_prefix_frames) {
     if (!valid_vocoder_chunk_frames(chunk_frames)) {
         error_msg_ = "vocoder_chunk_frames must be an integer from 17 to 256";
         return false;
@@ -1294,7 +1300,7 @@ bool AudioTokenizerDecoder::decode(const int32_t * codes, int32_t n_frames,
     }
     
     const auto & cfg = model_.config;
-    if (!codes || n_frames <= 0) {
+    if (!codes || n_frames <= 0 || trim_prefix_frames < 0 || trim_prefix_frames >= n_frames) {
         error_msg_ = "Invalid vocoder input";
         return false;
     }
@@ -1306,21 +1312,25 @@ bool AudioTokenizerDecoder::decode(const int32_t * codes, int32_t n_frames,
     const int32_t chunk_step = chunk_limit - left_context;
     if (n_frames > chunk_limit) {
         samples.clear();
-        samples.reserve((size_t)n_frames * 1920);
-        for (int32_t base = 0; base < n_frames; base += chunk_step) {
-            int32_t ctx_frames = std::min(left_context, base);
-            int32_t this_chunk = std::min(chunk_step, n_frames - base);
-            std::vector<float> chunk_samples;
+        samples.reserve((size_t)(n_frames - trim_prefix_frames) * 1920);
+        // Retained windows keep their original input and replay context.
+        const int32_t first_base = trim_prefix_frames / chunk_step * chunk_step;
+        std::vector<float> chunk_samples;
+        for (int32_t base = first_base; base < n_frames;) {
+            const int32_t ctx_frames = std::min(left_context, base);
+            const int32_t this_chunk = std::min(chunk_step, n_frames - base);
             if (!decode(codes + (size_t)(base - ctx_frames) * cfg.n_codebooks,
                         ctx_frames + this_chunk, chunk_samples, chunk_frames)) {
                 return false;
             }
-            const size_t skip_samples = (size_t)ctx_frames * 1920;
             if (chunk_samples.size() != (size_t)(ctx_frames + this_chunk) * 1920) {
                 error_msg_ = "Unexpected vocoder chunk sample count";
                 return false;
             }
+            const int32_t trim_frames = std::max(0, trim_prefix_frames - base);
+            const size_t skip_samples = (size_t)(ctx_frames + trim_frames) * 1920;
             samples.insert(samples.end(), chunk_samples.begin() + skip_samples, chunk_samples.end());
+            base += this_chunk;
         }
         return true;
     }
@@ -1487,6 +1497,10 @@ bool AudioTokenizerDecoder::decode(const int32_t * codes, int32_t n_frames,
     int64_t n_samples = audio_tensor->ne[0];
     samples.resize(n_samples);
     ggml_backend_tensor_get(audio_tensor, samples.data(), 0, n_samples * sizeof(float));
+    if (trim_prefix_frames > 0) {
+        const size_t skip_samples = (size_t)trim_prefix_frames * 1920;
+        samples.erase(samples.begin(), samples.begin() + std::min(skip_samples, samples.size()));
+    }
     int64_t t_end = ggml_time_us();
     
     fprintf(stderr, "  [Vocoder Breakdown] build_graph: %.1f ms | alloc: %.1f ms | inputs: %.1f ms | compute: %.1f ms | tensor_get: %.1f ms | total: %.1f ms\n",

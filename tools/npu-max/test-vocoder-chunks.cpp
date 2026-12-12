@@ -135,6 +135,28 @@ int main(int argc, char ** argv) {
     tts_result icl_single;
     if (!tts.decode_codes_streaming(icl_codes, icl_single, params, /*trim_prefix_frames=*/8) ||
         !valid_audio(icl_single.audio, 16)) return 10;
+    std::vector<float> icl_full;
+    if (!decoder.decode(icl_codes.data(), 24, icl_full, 100) || !valid_audio(icl_full, 24) ||
+        std::memcmp(icl_single.audio.data(), icl_full.data() + 8 * 1920,
+                    icl_single.audio.size() * sizeof(float)) != 0) return 12;
+
+    // A 21-frame window advances in 5-frame steps with up to 16 frames of context.
+    // Test both sides of a boundary, then keep only the final frame.
+    params.vocoder_chunk_frames = 21;
+    if (!decoder.decode(icl_codes.data(), 24, icl_full, 21) || !valid_audio(icl_full, 24)) return 13;
+    for (int trim : {4, 5, 6, 10, 23}) {
+        tts_result suffix;
+        if (!tts.decode_codes_streaming(icl_codes, suffix, params, trim) ||
+            !valid_audio(suffix.audio, 24 - trim) ||
+            std::memcmp(suffix.audio.data(), icl_full.data() + trim * 1920,
+                        suffix.audio.size() * sizeof(float)) != 0) {
+            fprintf(stderr, "Offline ICL suffix differs at trim %d: %s\n",
+                    trim, suffix.error_msg.c_str());
+            return 14;
+        }
+    }
+
+    params.vocoder_chunk_frames = 100;
     std::vector<float> icl_cb_emitted;
     int icl_cb_calls = 0, icl_cb_last = 0;
     tts.set_audio_chunk_callback([&](const float * data, int n, int sr, int last) {

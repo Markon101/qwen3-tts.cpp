@@ -80,6 +80,50 @@ rebuild on both sizes. Flipping a speaker byte also triggered a speaker-only
 rebuild on 1.7B. All repaired runs matched their disabled-cache WAV.
 These checks cover short ICL synthesis. The owner skipped listening for this change.
 
+## Skipping reference-only vocoder windows (2026-12-11)
+
+Offline ICL now starts decoding at the first original window that contributes
+generated speech. Retained windows use the same frame inputs, replay context,
+positions and output boundaries. Single-window input still uses its full
+reference context. Offline finite-audio validation checks the returned samples.
+
+The Galaxy S25 Ultra comparison used application baseline `01bf80e`, GGML
+`717597a2`, Q8_0 weights, HTP with six HVX workers and the default 100-frame
+window. Each size ran baseline, candidate, then baseline again with a warm
+on-disk speaker and Mimi cache. The 23.68-second reference contributed 297
+codec frames, and each run generated 96 frames (7.68 seconds) using seed
+`20261114` and temperature `0.9` for both samplers.
+
+| Size | Vocoder A1 / B / A2 | Synthesis wall A1 / B / A2 | Reduction vs. mean baseline |
+| --- | --- | --- | --- |
+| 0.6B | 8.220 / 3.287 / 8.503 s | 15.268 / 10.511 / 15.795 s | 32.3% |
+| 1.7B | 8.653 / 3.347 / 8.725 s | 19.139 / 14.080 / 19.455 s | 27.0% |
+
+Synthesis wall includes preprocessing and ends before WAV serialization.
+Process wall includes model loading, WAV serialization and teardown. Its mean
+baseline and candidate were 18.17 / 13.01 seconds for 0.6B and 24.18 / 18.89
+seconds for 1.7B. All six timed child processes stayed in `/top-app` with CPUs
+0–7 across 2,297 checks, sampled about every 50 ms. Per-operation profiling and
+placement tracing were disabled during timing, with strict HTP checks enabled.
+
+The candidate executed two vocoder graphs per timed request, down from five.
+Reference codec IDs, generated codec IDs, all 184,320 float output samples,
+and WAV bytes matched within each size. The amount of work eliminated depends
+on how many complete windows precede the generated speech. Timings cover one
+bracket per size on this cached-reference workload.
+
+Local provenance, per-trial logs, output hashes, CPU samples, and the timing
+driver are under `.cache/vocoder-suffix/`. The saved-code regression in
+`tools/npu-max/test-vocoder-chunks.cpp` checks trims within one window, on and
+around a boundary, after several completed windows, and down to the final
+frame. The full saved-code suite passed on HTP and OpenCL. The focused offline
+suffix comparisons also passed on CPU.
+
+The regular workspace launcher passed a 0.6B HTP smoke test after rebuilding the
+local CLI and C API library. It produced a non-silent 7,680-sample WAV with one
+HTP vocoder graph. The previous CLI and library binaries are archived alongside
+the run logs, and all five protected baseline hashes matched after the rebuild.
+
 ## Controllable vocoder windows
 
 The rebuilt NPU-Max launcher and native CLI accept:

@@ -196,6 +196,11 @@ public:
     bool decode(const int32_t * codes, int32_t n_frames,
                 std::vector<float> & samples,
                 int32_t chunk_frames = VOCODER_DEFAULT_CHUNK_FRAMES);
+
+    // Discard a prefix from the output while keeping the original decode windows.
+    bool decode_suffix(const int32_t * codes, int32_t n_frames,
+                       std::vector<float> & samples, int32_t chunk_frames,
+                       int32_t trim_prefix_frames);
     
     // Set CPU thread count and threadpool for vocoder decode
     void set_n_threads(int32_t n_threads);

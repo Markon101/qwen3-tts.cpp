@@ -691,7 +691,8 @@ bool Qwen3TTS::ensure_encoder_loaded(const tts_params & params, tts_result * res
 // --- decode_codes ----------------------------------------------------------
 bool Qwen3TTS::decode_codes(const std::vector<int32_t> & codes,
                              tts_result & result,
-                             const tts_params & params) {
+                             const tts_params & params,
+                             int32_t trim_prefix_frames) {
     if (!decoder_loaded_) {
         int64_t t0 = get_time_ms();
         if (!audio_decoder_.load_model(decoder_model_path_)) {
@@ -712,7 +713,8 @@ bool Qwen3TTS::decode_codes(const std::vector<int32_t> & codes,
     }
 
     int64_t t0 = get_time_ms();
-    if (!audio_decoder_.decode(codes.data(), n_frames, result.audio, params.vocoder_chunk_frames)) {
+    if (!audio_decoder_.decode_suffix(codes.data(), n_frames, result.audio,
+                                      params.vocoder_chunk_frames, trim_prefix_frames)) {
         result.error_msg = "Vocoder decode failed: " + audio_decoder_.get_error();
         return false;
     }
@@ -742,17 +744,7 @@ bool Qwen3TTS::decode_codes_streaming(const std::vector<int32_t> & codes,
                                        int32_t trim_prefix_frames) {
     // No chunk callback → delegate to normal single-shot path
     if (!audio_chunk_callback_) {
-        if (!decode_codes(codes, result, params)) {
-            return false;
-        }
-        if (trim_prefix_frames > 0 && !result.audio.empty()) {
-            const size_t cut = std::min<size_t>((size_t)trim_prefix_frames * 1920, result.audio.size());
-            std::vector<float> trimmed(
-                std::make_move_iterator(result.audio.begin() + (ptrdiff_t)cut),
-                std::make_move_iterator(result.audio.end()));
-            result.audio = std::move(trimmed);
-        }
-        return true;
+        return decode_codes(codes, result, params, trim_prefix_frames);
     }
 
     // Ensure decoder is loaded

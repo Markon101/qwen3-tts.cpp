@@ -374,7 +374,8 @@ private:
     // Decode audio codes to waveform (lazy-loads decoder in low-mem mode)
     bool decode_codes(const std::vector<int32_t> & codes,
                        tts_result & result,
-                       const tts_params & params);
+                       const tts_params & params,
+                       int32_t trim_prefix_frames);
 
     // Translate tts_params language string to codec token ID
     int32_t params_language_id(const tts_params & params) const;
