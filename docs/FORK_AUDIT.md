@@ -80,6 +80,82 @@ rebuild on both sizes. Flipping a speaker byte also triggered a speaker-only
 rebuild on 1.7B. All repaired runs matched their disabled-cache WAV.
 These checks cover short ICL synthesis. The owner skipped listening for this change.
 
+## HTP embedding load and transfer checks (2026-12-11)
+
+On Linux and Android, the HTP loader now maps the GGUF read-only for the F16
+text and codec tables when text gathering runs on CPU. GGML wraps the page-aligned
+file mapping and binds those tensors at their GGUF offsets before allocating HTP
+weights. The CPU gathers text rows and converts codec rows with the same F16
+conversion routine. The projection MLP stays on HTP. Keep the GGUF intact
+while the model is loaded, including during long-lived server sessions.
+
+Set `QWEN3_TTS_HTP_MMAP_EMBEDDINGS=0` before loading to use the previous
+shared-DDR view and host codec cache. Unsupported formats and unavailable
+mappings also use the previous loader. `QWEN3_TTS_HTP_HOST_TEXT_EMBD=0`
+disables both optimizations for the original placement control.
+
+### Measured scope
+
+Galaxy S25 Ultra, application baseline `bfac46e`, GGML `717597a2`, Release
+build, Q8_0 weights, two CPU threads and six HVX workers. Each size used
+four fresh processes in baseline / mapped / mapped / baseline order.
+The speaker and Mimi disk caches were warm. The harness hashed each model
+before its trials, so filesystem cache state may favor repeated use. Each run used
+the same 297-frame ICL reference and transcript, 32 generated frames
+(2.56 s), seed 20261114, temperature 0.9, top-k 50 and top-p 1 for both
+samplers. Strict placement and finite checks were on. The harness redirected
+logs and disabled progress, placement traces and DSP profiling during timing.
+All 1,483 child scheduling samples showed `/top-app` and CPUs 0–7.
+
+| Size | Mean load, s | Mean generation, s | Mean process wall, s | Mean sampled peak RSS, MiB |
+| --- | --- | --- | --- | --- |
+| 0.6B | 2.260 → 1.589 | 3.471 → 3.484 | 7.768 → 7.064 | 724.7 → 635.5 |
+| 1.7B | 4.363 → 3.186 | 5.344 → 5.605 | 11.874 → 10.950 | 787.7 → 668.3 |
+
+Process wall includes loading, synthesis, writing the outputs and teardown,
+with about 50 ms polling resolution. Timings varied across trials, especially
+1.7B load (baseline 4.885 and 3.841 s, mapped 3.601 and 2.770 s).
+The measured gain is in startup. The 1.7B generation stage averaged 261 ms
+longer on this short fixture. A separate 96-frame baseline left `/top-app`
+during generation and was stopped and excluded.
+
+In separate eight-frame diagnostic runs the HTP transfer counters recorded
+17 fewer tensor sets per load. Logical bytes fell by 691,535,872 on 0.6B and
+760,741,888 on 1.7B. These figures describe tensor uploads. Physical DRAM
+bandwidth was unavailable. Each comparison matched tensor-get bytes, repacked
+bytes, dispatch count (166), and graph placement. The text projection had one
+CPU gather and five HTP nodes. Talker, predictor and vocoder compute stayed
+on HTP with one split. The mapping spans the GGUF virtual address range.
+Process RSS and backend allocation sizes measure different things.
+
+### Reproduction
+
+Use the prepared NPU-Max build and the workspace models. The projection test
+compares original, shared-DDR, mapped, and original again, with reload and
+cleanup checks. It includes first, second and last rows of all 16 codec tables.
+
+```sh
+cmake --build .cache/npu-max/app-build --parallel 2
+for size in 0.6b 1.7b; do
+    sh tools/npu-max/native-env.sh \
+        .cache/npu-max/app-build/tools/npu/npu-max-test-htp-text-embedding \
+        "../../models/qwen3-tts-$size-q8_0.gguf" hexagon
+done
+```
+
+The projection and codec checks passed on both HTP sizes and the 0.6B CPU
+control. Local logs, inputs by hash, raw outputs, and the measurement and
+diagnostic drivers are under `.cache/htp-embeddings/`. The harness used
+`npu-max-test-generation-synthesis MODEL TOKENIZER REF_WAV REF_TEXT_FILE
+TEXT_FILE OUT_PREFIX 32 20261114 0.9` with a warm cache for each model.
+Use separate output prefixes and compare `-codes.i32`, `-reference-codes.i32`,
+`-audio.f32` and `.wav` byte-for-byte. All four matched within each model
+for the 32-frame runs and eight-frame diagnostics. The rebuilt local application
+also matched the saved 96-frame outputs for both models and the previous
+greedy 0.6B launcher WAV in separate correctness checks. These checks ran
+outside the controlled timing set. A truncated 0.6B GGUF was rejected at
+the embedding bounds check.
+
 ## Skipping reference-only vocoder windows (2026-12-11)
 
 Offline ICL now starts decoding at the first original window that contributes

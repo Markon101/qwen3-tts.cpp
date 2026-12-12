@@ -185,8 +185,9 @@ struct tts_transformer_model {
     
     // Backend buffer for weights
     ggml_backend_buffer_t buffer = nullptr;
-    // Non-owning CPU view of the F16 vocabulary in HTP shared DDR.
-    // Free this wrapper before the main buffer that owns the weight storage.
+    // CPU view of the mapped GGUF embeddings or the shared HTP vocabulary.
+    // Release the view before its backing storage.
+    std::shared_ptr<uint8_t> embedding_mapping;
     ggml_backend_buffer_t text_embd_buffer = nullptr;
     
     // Tensor name to tensor mapping

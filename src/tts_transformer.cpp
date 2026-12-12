@@ -14,6 +14,9 @@
 #include <cstdlib>
 #include <cctype>
 #include <sys/stat.h>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace qwen3_tts {
 
@@ -889,21 +892,102 @@ bool TTSTransformer::create_tensors(struct gguf_context * ctx) {
      return true;
  }
 
+#if defined(__linux__)
+// The HTP path gathers F16 text and codec rows on the host. Bind those tensors
+// before allocating the HTP buffer so only selected GGUF pages need to be read.
+static bool map_host_embeddings(tts_transformer_model & model, gguf_context * ctx,
+                                FILE * file, std::string & error) {
+    const char * enabled = getenv("QWEN3_TTS_HTP_MMAP_EMBEDDINGS");
+    if (enabled && strcmp(enabled, "0") == 0) return true;
+
+    struct stat st = {};
+    if (fstat(fileno(file), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+        (uint64_t)st.st_size > SIZE_MAX) return true;
+    const size_t length = (size_t)st.st_size;
+    const size_t data_offset = gguf_get_data_offset(ctx);
+    std::vector<ggml_tensor *> tables = {model.text_embd, model.codec_embd};
+    tables.insert(tables.end(), model.code_pred_embd.begin(), model.code_pred_embd.end());
+    std::vector<size_t> offsets;
+    for (const auto * table : tables) {
+        if (!table || table->type != GGML_TYPE_F16) return true;
+        const int64_t id = gguf_find_tensor(ctx, table->name);
+        if (id < 0) return true;
+        const size_t offset = gguf_get_tensor_offset(ctx, id);
+        if (data_offset > length || offset > length - data_offset ||
+            ggml_nbytes(table) > length - data_offset - offset ||
+            ggml_nbytes(table) != gguf_get_tensor_size(ctx, id)) {
+            error = "Invalid GGUF embedding extent: " + std::string(table->name);
+            return false;
+        }
+        if ((data_offset + offset) % GGML_MEM_ALIGN != 0) return true;
+        offsets.push_back(data_offset + offset);
+    }
+
+    void * base = mmap(nullptr, length, PROT_READ, MAP_PRIVATE, fileno(file), 0);
+    if (base == MAP_FAILED) return true;
+    model.embedding_mapping = std::shared_ptr<uint8_t>(static_cast<uint8_t *>(base),
+        [length](uint8_t * data) { munmap(data, length); });
+    // GGML requires an aligned buffer base. Individual rows use GGUF offsets.
+    model.text_embd_buffer = ggml_backend_cpu_buffer_from_ptr(base, length);
+    if (!model.text_embd_buffer) {
+        error = "Failed to wrap mapped GGUF embeddings";
+        return false;
+    }
+    ggml_backend_buffer_set_usage(model.text_embd_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    size_t bytes = 0;
+    for (size_t i = 0; i < tables.size(); ++i) {
+        if (ggml_backend_tensor_alloc(model.text_embd_buffer, tables[i],
+                                      model.embedding_mapping.get() + offsets[i]) != GGML_STATUS_SUCCESS) {
+            error = "Failed to bind mapped GGUF embedding: " + std::string(tables[i]->name);
+            return false;
+        }
+        bytes += ggml_nbytes(tables[i]);
+    }
+    fprintf(stderr, "  HTP: mapped %zu host embedding tables (%zu bytes) from GGUF\n",
+            tables.size(), bytes);
+    return true;
+}
+#endif
+
 bool TTSTransformer::load_tensor_data(const std::string & path, struct gguf_context * ctx,
                                        ggml_backend_t backend) {
     // backend is owned by the caller (load_model via state_.backend) — do NOT release it here.
-    model_.buffer = ggml_backend_alloc_ctx_tensors(model_.ctx, backend);
-    if (!model_.buffer) {
-        error_msg_ = "Failed to allocate tensor buffer";
-        return false;
-    }
-    
     FILE * f = fopen(path.c_str(), "rb");
     if (!f) {
         error_msg_ = "Failed to open file for reading: " + path;
         return false;
     }
-    
+
+    const char * host_text = getenv("QWEN3_TTS_HTP_HOST_TEXT_EMBD");
+    bool cpu_gather = false;
+    if (model_.text_embd && model_.text_embd->type == GGML_TYPE_F16 &&
+        strncmp(ggml_backend_name(backend), "HTP", 3) == 0 &&
+        (!host_text || strcmp(host_text, "0") != 0)) {
+        const ggml_init_params probe_params = {2 * ggml_tensor_overhead(), nullptr, true};
+        ggml_context * probe = ggml_init(probe_params);
+        if (!probe) {
+            error_msg_ = "Failed to create text embedding placement probe";
+            fclose(f);
+            return false;
+        }
+        ggml_tensor * ids = ggml_new_tensor_1d(probe, GGML_TYPE_I32, 1);
+        ggml_tensor * rows = ggml_get_rows(probe, model_.text_embd, ids);
+        cpu_gather = !ggml_backend_supports_op(backend, rows);
+        ggml_free(probe);
+    }
+#if defined(__linux__)
+    if (cpu_gather && !map_host_embeddings(model_, ctx, f, error_msg_)) {
+        fclose(f);
+        return false;
+    }
+#endif
+    model_.buffer = ggml_backend_alloc_ctx_tensors(model_.ctx, backend);
+    if (!model_.buffer) {
+        error_msg_ = "Failed to allocate tensor buffer";
+        fclose(f);
+        return false;
+    }
+
     const size_t data_offset = gguf_get_data_offset(ctx);
     const int64_t n_tensors = gguf_get_n_tensors(ctx);
     std::vector<uint8_t> read_buf;
@@ -920,6 +1004,7 @@ bool TTSTransformer::load_tensor_data(const std::string & path, struct gguf_cont
         
         struct ggml_tensor * tensor = it->second;
         size_t nbytes = ggml_nbytes(tensor);
+        if (model_.embedding_mapping && tensor->buffer == model_.text_embd_buffer) continue;
         tensor_offsets[tensor] = offset;
 
         read_buf.resize(nbytes);
@@ -995,40 +1080,22 @@ bool TTSTransformer::load_tensor_data(const std::string & path, struct gguf_cont
     
     fclose(f);
 
-    // F16 weights are plain bytes in HTP shared DDR (unlike repacked quants).
-    // GET_ROWS currently falls back to CPU; expose a non-owning CPU alias so
-    // the scheduler gathers in place instead of copying the entire vocabulary.
-    // The main model buffer remains the sole owner of the weight allocation.
-    const char * host_text = getenv("QWEN3_TTS_HTP_HOST_TEXT_EMBD");
-    if (model_.text_embd && model_.text_embd->type == GGML_TYPE_F16 &&
-        strncmp(ggml_backend_name(backend), "HTP", 3) == 0 &&
-        (!host_text || strcmp(host_text, "0") != 0) &&
+    // Fall back to the shared DDR view when file mapping is unavailable.
+    if (cpu_gather && !model_.embedding_mapping &&
         (uintptr_t)model_.text_embd->data % ggml_backend_buft_get_alignment(ggml_backend_cpu_buffer_type()) == 0) {
-        const ggml_init_params probe_params = {2 * ggml_tensor_overhead(), nullptr, true};
-        ggml_context * probe = ggml_init(probe_params);
-        if (!probe) {
-            error_msg_ = "Failed to create text embedding placement probe";
+        model_.text_embd_buffer = ggml_backend_cpu_buffer_from_ptr(
+            model_.text_embd->data, ggml_nbytes(model_.text_embd));
+        ggml_tensor * alias = ggml_dup_tensor(model_.ctx, model_.text_embd);
+        if (!model_.text_embd_buffer || ggml_backend_tensor_alloc(
+                model_.text_embd_buffer, alias, model_.text_embd->data) != GGML_STATUS_SUCCESS) {
+            error_msg_ = "Failed to create CPU text embedding view";
             return false;
         }
-        ggml_tensor * ids = ggml_new_tensor_1d(probe, GGML_TYPE_I32, 1);
-        ggml_tensor * rows = ggml_get_rows(probe, model_.text_embd, ids);
-        const bool cpu_gather = !ggml_backend_supports_op(backend, rows);
-        ggml_free(probe);
-        if (cpu_gather) {
-            model_.text_embd_buffer = ggml_backend_cpu_buffer_from_ptr(
-                model_.text_embd->data, ggml_nbytes(model_.text_embd));
-            ggml_tensor * alias = ggml_dup_tensor(model_.ctx, model_.text_embd);
-            if (!model_.text_embd_buffer || ggml_backend_tensor_alloc(
-                    model_.text_embd_buffer, alias, model_.text_embd->data) != GGML_STATUS_SUCCESS) {
-                error_msg_ = "Failed to create CPU text embedding view";
-                return false;
-            }
-            ggml_set_name(alias, model_.text_embd->name);
-            ggml_backend_buffer_set_usage(model_.text_embd_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-            model_.text_embd = alias;
-            fprintf(stderr, "  HTP text embedding: zero-copy CPU view of %zu bytes\n",
-                    ggml_backend_buffer_get_size(model_.text_embd_buffer));
-        }
+        ggml_set_name(alias, model_.text_embd->name);
+        ggml_backend_buffer_set_usage(model_.text_embd_buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        model_.text_embd = alias;
+        fprintf(stderr, "  HTP text embedding: zero-copy CPU view of %zu bytes\n",
+                ggml_backend_buffer_get_size(model_.text_embd_buffer));
     }
     return true;
 }
@@ -1306,7 +1373,8 @@ bool TTSTransformer::lookup_embedding_rows(struct ggml_tensor * embedding, const
     }
 
     const int32_t embd_dim = (int32_t) embedding->ne[0];
-    if (model_.host_embd_raw.find(embedding) != model_.host_embd_raw.end() ||
+    if ((model_.embedding_mapping && embedding->buffer == model_.text_embd_buffer) ||
+        model_.host_embd_raw.find(embedding) != model_.host_embd_raw.end() ||
         (n_tokens <= 32 &&
          (embedding->type == GGML_TYPE_F16 || embedding->type == GGML_TYPE_F32))) {
         output.resize((size_t) embd_dim * n_tokens);
@@ -1391,9 +1459,15 @@ bool TTSTransformer::lookup_single_embedding_row(struct ggml_tensor * embedding,
     }
 
     const size_t row_offset = (size_t) token_id * embedding->nb[1];
-    auto host_it = model_.host_embd_raw.find(embedding);
-    if (host_it != model_.host_embd_raw.end()) {
-        const uint8_t * row_ptr = host_it->second.data() + row_offset;
+    const uint8_t * host = nullptr;
+    if (model_.embedding_mapping && embedding->buffer == model_.text_embd_buffer) {
+        host = static_cast<const uint8_t *>(embedding->data);
+    } else {
+        auto host_it = model_.host_embd_raw.find(embedding);
+        if (host_it != model_.host_embd_raw.end()) host = host_it->second.data();
+    }
+    if (host) {
+        const uint8_t * row_ptr = host + row_offset;
         if (embedding->type == GGML_TYPE_F32) {
             memcpy(out_row, row_ptr, (size_t) embd_dim * sizeof(float));
             return true;
@@ -4804,6 +4878,9 @@ void free_transformer_model(tts_transformer_model & model) {
         ggml_backend_buffer_free(model.text_embd_buffer);
         model.text_embd_buffer = nullptr;
     }
+    model.embedding_mapping.reset();
+    model.text_embd = nullptr;
+    model.codec_embd = nullptr;
     if (model.buffer) {
         ggml_backend_buffer_free(model.buffer);
         model.buffer = nullptr;
